@@ -10,7 +10,6 @@ import searchengine.dto.statistics.GenericResponse;
 import searchengine.dto.statistics.StatisticsResponse;
 import searchengine.services.IndexingService;
 import searchengine.services.SearchService;
-import searchengine.services.SearchServiceImpl;
 import searchengine.services.StatisticsService;
 
 @Slf4j
@@ -23,24 +22,26 @@ public class ApiController {
     private final IndexingService indexingService;
     private final SearchService searchService;
 
-
     @GetMapping("/statistics")
     public ResponseEntity<StatisticsResponse> statistics() {
         return ResponseEntity.ok(statisticsService.getStatistics());
     }
 
     @GetMapping("/startIndexing")
-    public ResponseEntity<GenericResponse> startIndexing(){
+    public ResponseEntity<GenericResponse> startIndexing() {
         GenericResponse response = indexingService.startIndexing();
-        if (!response.isResult()){
+        if (!response.isResult()) {
             HttpStatus status = HttpStatus.BAD_REQUEST;
             String error = response.getError();
-            if (error != null){
-                if (error.startsWith("Индексация уже запушена") || error.startsWith("Индексация не запушена")
-                || error.startsWith("Данная страница находиться за пределами")){
+            if (error != null) {
+                // Исправлены орфографические ошибки: "запушена" -> "запущена", "находиться" -> "находится"
+                if (error.startsWith("Индексация уже запущена") ||
+                        error.startsWith("Индексация не запущена") ||
+                        error.startsWith("Данная страница находится за пределами")) {
                     status = HttpStatus.BAD_REQUEST;
                 }
-                if (error.startsWith("Ошибка базы данных") || error.startsWith("Ошибка при работе с базой данных")){
+                if (error.startsWith("Ошибка базы данных") ||
+                        error.startsWith("Ошибка при работе с базой данных")) {
                     status = HttpStatus.INTERNAL_SERVER_ERROR;
                 }
             }
@@ -50,17 +51,18 @@ public class ApiController {
     }
 
     @GetMapping("/stopIndexing")
-    public ResponseEntity<GenericResponse> stopIndexing(){
+    public ResponseEntity<GenericResponse> stopIndexing() {
         GenericResponse response = indexingService.stopIndexing();
-        if (!response.isResult()){
+        if (!response.isResult()) {
             HttpStatus status = HttpStatus.BAD_REQUEST;
             String error = response.getError();
-
-            if (error != null){
-                if (error.startsWith("Индексация не запушена")){
+            if (error != null) {
+                // Исправлена орфографическая ошибка: "запушена" -> "запущена"
+                if (error.startsWith("Индексация не запущена")) {
                     status = HttpStatus.BAD_REQUEST;
                 }
-                if (error.startsWith("Ошибка базы данных") || error.startsWith("Ошибка при работе базой данных")){
+                if (error.startsWith("Ошибка базы данных") ||
+                        error.startsWith("Ошибка при работе с базой данных")) {
                     status = HttpStatus.INTERNAL_SERVER_ERROR;
                 }
             }
@@ -70,18 +72,19 @@ public class ApiController {
     }
 
     @PostMapping("/indexPage")
-    public ResponseEntity<GenericResponse> indexPage(@RequestParam("url") String url){
+    public ResponseEntity<GenericResponse> indexPage(@RequestParam("url") String url) {
         GenericResponse response = indexingService.indexPage(url);
-        if (!response.isResult()){
+        if (!response.isResult()) {
             HttpStatus status = HttpStatus.BAD_REQUEST;
             String error = response.getError();
-
-            if (error != null){
-                if (error.startsWith("Данная страница находиться за пределами")){
+            if (error != null) {
+                // Исправлена орфографическая ошибка: "находиться" -> "находится"
+                if (error.startsWith("Данная страница находится за пределами")) {
                     status = HttpStatus.BAD_REQUEST;
                 }
-                if (error.startsWith("Ошибка базы данных") || error.startsWith("Ошибка при работе базой данных")
-                || error.startsWith("Ошибка при индексации страницы")){
+                if (error.startsWith("Ошибка базы данных") ||
+                        error.startsWith("Ошибка при работе с базой данных") ||
+                        error.startsWith("Ошибка при индексации страницы")) {
                     status = HttpStatus.INTERNAL_SERVER_ERROR;
                 }
             }
@@ -97,11 +100,8 @@ public class ApiController {
             @RequestParam(value = "offset", defaultValue = "0") int offset,
             @RequestParam(value = "limit", defaultValue = "20") int limit
     ) {
-        // Логируем входящий запрос
-        log.info("=== SEARCH REQUEST ===");
-        log.info("Query: '{}'", query);
-        log.info("Site: '{}'", site);
-        log.info("Offset: {}, Limit: {}", offset, limit);
+        log.debug("Search request - Query: '{}', Site: '{}', Offset: {}, Limit: {}",
+                query, site, offset, limit);
 
         // Проверка на пустой запрос
         if (query == null || query.trim().isEmpty()) {
@@ -113,9 +113,8 @@ public class ApiController {
         // Вызов сервиса
         SearchResponse response;
         try {
-            log.info("Calling search service...");
             response = searchService.search(query.trim(), site, offset, limit);
-            log.info("Search service returned: result={}, count={}, dataSize={}",
+            log.debug("Search returned: result={}, count={}, dataSize={}",
                     response.isResult(),
                     response.getCount(),
                     response.getData() != null ? response.getData().size() : 0);
@@ -127,15 +126,12 @@ public class ApiController {
 
         // Успешный результат
         if (response.isResult()) {
-            log.info("Search successful, returning {} results",
-                    response.getData() != null ? response.getData().size() : 0);
             return ResponseEntity.ok(response);
         }
 
         // Определяем статус в зависимости от типа ошибки
         HttpStatus status = HttpStatus.BAD_REQUEST;
         String errorMessage = response.getError();
-
         log.warn("Search failed with error: {}", errorMessage);
 
         if (errorMessage != null) {
@@ -143,9 +139,6 @@ public class ApiController {
                     errorMessage.contains("Ошибка при работе с базой данных") ||
                     errorMessage.contains("LemmaFinder")) {
                 status = HttpStatus.INTERNAL_SERVER_ERROR;
-                log.error("Server error during search: {}", errorMessage);
-            } else {
-                log.warn("Client error during search: {}", errorMessage);
             }
         }
 

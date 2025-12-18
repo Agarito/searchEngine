@@ -1,8 +1,5 @@
 package searchengine.services;
 
-import ch.qos.logback.classic.joran.action.ReceiverAction;
-import lombok.Data;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Connection;
 import org.jsoup.Jsoup;
@@ -10,10 +7,8 @@ import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.amqp.RabbitProperties;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import searchengine.config.SitesList;
 import searchengine.dao.IndexRepository;
 import searchengine.dao.LemmaRepository;
@@ -23,320 +18,355 @@ import searchengine.dto.statistics.GenericResponse;
 import searchengine.model.*;
 import searchengine.util.LemmaFinder;
 
-import javax.annotation.PostConstruct;
 import java.io.IOException;
-import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Главный сервис индексации сайтов.
+ *
+ * АРХИТЕКТУРНЫЕ РЕШЕНИЯ:
+ *
+ * 1. startIndexing() НЕ помечен @Transactional
+ *    - Каждый сайт инициализируется в отдельной транзакции через SiteInitializer
+ *    - Это гарантирует, что данные сохранены ДО запуска асинхронных потоков
+ *
+ * 2. Используем ForkJoinPool для параллельного обхода
+ *    - Каждый сайт получает свой пул потоков
+ *    - PageCrawlerTask — рекурсивная задача для обхода страниц
+ *
+ * 3. Все операции с БД изолированы в отдельных компонентах
+ *    - SiteInitializer — инициализация сайтов
+ *    - PageIndexingHelper — сохранение страниц и индексация
+ *    - SiteStatusUpdater — обновление статусов
+ */
 @Service
 @Slf4j
-public class IndexServicesImpl implements IndexingService{
+public class IndexServicesImpl implements IndexingService {
+
+    // ========================================================================
+    // ЗАВИСИМОСТИ
+    // ========================================================================
 
     private final SitesList sitesList;
     private final SiteRepository siteRepository;
     private final PageRepository pageRepository;
     private final IndexRepository indexRepository;
+    private final LemmaRepository lemmaRepository;
+    private final PageIndexingHelper pageIndexingHelper;
+    private final SiteStatusUpdater siteStatusUpdater;
+    private final SiteInitializer siteInitializer;
+    private final LemmaFinder lemmaFinder;
+
+    // ========================================================================
+    // СОСТОЯНИЕ
+    // ========================================================================
+
     private final AtomicBoolean indexingInProgress = new AtomicBoolean(false);
     private final List<ForkJoinPool> activePools = new CopyOnWriteArrayList<>();
-    private final LemmaRepository lemmaRepository;
+    private final AtomicInteger totalPagesIndexed = new AtomicInteger(0);
 
-    @Value("${indexing-settings.user-agent:HeliontSearchBot")
+    // ========================================================================
+    // НАСТРОЙКИ
+    // ========================================================================
+
+    @Value("${indexing-settings.user-agent:HeliontSearchBot}")
     private String userAgent;
 
-    @Value("${indexing-settings.referer:http://www.google.com")
+    @Value("${indexing-settings.referer:http://www.google.com}")
     private String referer;
 
-    private LemmaFinder lemmaFinder;
+    // ========================================================================
+    // КОНСТРУКТОР
+    // ========================================================================
 
-    public IndexServicesImpl(SitesList sitesList, SiteRepository siteRepository, PageRepository pageRepository, IndexRepository indexRepository, LemmaRepository lemmaRepository) {
+    public IndexServicesImpl(SitesList sitesList,
+                             SiteRepository siteRepository,
+                             PageRepository pageRepository,
+                             IndexRepository indexRepository,
+                             LemmaRepository lemmaRepository,
+                             PageIndexingHelper pageIndexingHelper,
+                             SiteStatusUpdater siteStatusUpdater,
+                             SiteInitializer siteInitializer,
+                             LemmaFinder lemmaFinder) {
         this.sitesList = sitesList;
         this.siteRepository = siteRepository;
         this.pageRepository = pageRepository;
         this.indexRepository = indexRepository;
         this.lemmaRepository = lemmaRepository;
+        this.pageIndexingHelper = pageIndexingHelper;
+        this.siteStatusUpdater = siteStatusUpdater;
+        this.siteInitializer = siteInitializer;
+        this.lemmaFinder = lemmaFinder;
     }
 
-    @PostConstruct
-    public void init(){
-        try {
-            this.lemmaFinder = LemmaFinder.getInstance();
-            log.info("LemmaFinder успешно инициализирован");
-        } catch (IOException e) {
-            log.error("Не удалось инициализировать LemmaFinder", e);
-            throw new RuntimeException("Ошибка инициализации LemmaFinder", e);
-        }
-    }
+    // ========================================================================
+    // startIndexing — БЕЗ @Transactional!
+    // ========================================================================
 
     @Override
-    @Transactional
     public GenericResponse startIndexing() {
         try {
-            if (indexingInProgress.get()){
-                return new GenericResponse(false, "Индексация уже запушена");
+            if (indexingInProgress.get()) {
+                log.warn("Индексация уже запущена");
+                return new GenericResponse(false, "Индексация уже запущена");
             }
 
             indexingInProgress.set(true);
+            totalPagesIndexed.set(0);
 
-            for (searchengine.config.Site configSite : sitesList.getSites()){
-                searchengine.model.Site existingSite = siteRepository.findByUrl(configSite.getUrl());
+            log.info("╔════════════════════════════════════════╗");
+            log.info("║       ЗАПУСК ИНДЕКСАЦИИ САЙТОВ         ║");
+            log.info("╚════════════════════════════════════════╝");
+            log.info("Количество сайтов: {}", sitesList.getSites().size());
 
-                if (existingSite != null){
-                    siteRepository.delete(existingSite);
-                    siteRepository.flush();
+            List<CompletableFuture<Void>> futures = new ArrayList<>();
+
+            for (searchengine.config.Site configSite : sitesList.getSites()) {
+                log.info("────────────────────────────────────────");
+                log.info("Сайт: {} ({})", configSite.getName(), configSite.getUrl());
+
+                // Инициализация в ОТДЕЛЬНОЙ транзакции через TransactionTemplate
+                Site siteEntity = siteInitializer.initializeSite(
+                        configSite.getUrl(),
+                        configSite.getName()
+                );
+
+                if (siteEntity == null) {
+                    log.error("Не удалось инициализировать сайт: {}", configSite.getUrl());
+                    continue;
                 }
 
-                searchengine.model.Site siteEntity = new searchengine.model.Site();
-                siteEntity.setName(configSite.getName());
-                siteEntity.setUrl(configSite.getUrl());
-                siteEntity.setStatus(SiteStatus.INDEXING);
-                siteEntity.setStatusTime(LocalDateTime.now());
-                siteEntity.setLastError(null);
-                siteEntity = siteRepository.save(siteEntity);
+                log.info("Сайт создан: id={}, status={}", siteEntity.getId(), siteEntity.getStatus());
 
-                ForkJoinPool pool = new ForkJoinPool();
+                // Создаём пул потоков для этого сайта
+                int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+                ForkJoinPool pool = new ForkJoinPool(
+                        threads,
+                        ForkJoinPool.defaultForkJoinWorkerThreadFactory,
+                        (t, e) -> log.error("Ошибка в потоке {}: {}", t.getName(), e.getMessage()),
+                        false
+                );
                 activePools.add(pool);
 
-                final searchengine.model.Site finalSite = siteEntity;
-                pool.submit(() -> {
-                    try {
-                        new PageCrawlerTask(finalSite, configSite.getUrl(), new HashSet<>()).compute();
-                    } catch (Exception e){
-                        log.error("Ошибка при обходе сайта {}", configSite.getUrl(), e);
-                        finalSite.setStatus(SiteStatus.FAILED);
-                        finalSite.setLastError(e.getMessage());
-                        finalSite.setStatusTime(LocalDateTime.now());
-                        siteRepository.save(finalSite);
-                    }
+                final Site finalSite = siteEntity;
+                final String siteUrl = configSite.getUrl();
+
+                // Запускаем индексацию асинхронно
+                CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                    crawlSite(finalSite, siteUrl, pool);
                 });
+
+                futures.add(future);
+
+                // Пауза между запуском сайтов
+                Thread.sleep(1000);
             }
 
-            CompletableFuture.runAsync(() -> {
-                        for (ForkJoinPool pool : activePools) {
-                            pool.shutdown();
-                            try {
-                                pool.awaitTermination(Long.MAX_VALUE, TimeUnit.MILLISECONDS);
-                            } catch (InterruptedException e) {
-                                log.error("Ожидание завершения пула прервано ", e);
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                        activePools.clear();
-
-                        List<searchengine.model.Site> indexSites = siteRepository.findByStatus(SiteStatus.INDEXING);
-
-                        for (searchengine.model.Site site : indexSites) {
-                            site.setStatus(SiteStatus.INDEXED);
-                            site.setStatusTime(LocalDateTime.now());
-                            siteRepository.save(site);
-                        }
-
-                        indexingInProgress.set(false);
-            });
+            // Ожидание в фоновом потоке
+            CompletableFuture.runAsync(() -> waitForCompletion(futures));
 
             return new GenericResponse(true);
-        }catch (DataAccessException ex){
-            log.error("Ошибка при работе с БД во время индексации ", ex);
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            indexingInProgress.set(false);
+            return new GenericResponse(false, "Индексация прервана");
+        } catch (DataAccessException ex) {
+            log.error("Ошибка БД", ex);
+            indexingInProgress.set(false);
             return new GenericResponse(false, "Ошибка базы данных");
+        } catch (Exception e) {
+            log.error("Ошибка запуска индексации", e);
+            indexingInProgress.set(false);
+            return new GenericResponse(false, "Ошибка: " + e.getMessage());
         }
     }
+
+    // ========================================================================
+    // stopIndexing
+    // ========================================================================
 
     @Override
     public GenericResponse stopIndexing() {
         try {
-            if (!indexingInProgress.get()){
-                return new GenericResponse(false, "Индексация не запушена");
+            if (!indexingInProgress.get()) {
+                return new GenericResponse(false, "Индексация не запущена");
             }
 
+            log.info("Остановка индексации...");
+
             for (ForkJoinPool pool : activePools) {
-                pool.shutdown();
+                pool.shutdownNow();
             }
             activePools.clear();
             indexingInProgress.set(false);
 
-            List<searchengine.model.Site> indexingSites = siteRepository.findByStatus(SiteStatus.INDEXING);
+            siteStatusUpdater.updateIndexingSitesToFailed();
 
-            for (searchengine.model.Site site : indexingSites) {
-                site.setStatus(SiteStatus.FAILED);
-                site.setLastError("Индексация остановлено пользователем");
-                site.setStatusTime(LocalDateTime.now());
-                siteRepository.save(site);
-            }
             return new GenericResponse(true);
-        } catch (DataAccessException e) {
-            log.error("Ошибка при работе с БД в методе работы stopIndexing()", e);
-            return new GenericResponse(false, "Ошибка при работе с базой данных");
+
+        } catch (Exception e) {
+            log.error("Ошибка остановки", e);
+            return new GenericResponse(false, "Ошибка: " + e.getMessage());
         }
     }
 
-    /**
-     * Метод для извлечения лемм из текста и создания записей в БД
-     * @param site - сайт, которому принадлежит индексируемая страница. Используется для связывания лемм с конкретным сайтом в БД
-     * @param page - страница, содержимого которой индексируется. Должна быть предварительно сохранена в БД с заполненным ID
-     * @param text - очищенный текстовый контент страницы без HTML тегов. Рекомендуется предварительно обработать методом {@link LemmaFinder#clearHtml(String)}
-     */
-    private void processPageIndexing(searchengine.model.Site site, Page page, String text) {
-        Map<String, Integer> lemmas = lemmaFinder.collectLemmas(text);
-
-        if (lemmas.isEmpty()){
-            log.warn("Для страницы {} не найдено лемм", page.getPath());
-            return;
-        }
-
-        for (Map.Entry<String, Integer> entry : lemmas.entrySet()) {
-            String lemmaStr = entry.getKey();
-            int rank = entry.getValue();
-
-            Lemma lemma = lemmaRepository.findBySiteAndLemma(site, lemmaStr)
-                    .orElseGet(() -> {
-                        Lemma newLemma = new Lemma();
-                        newLemma.setSite(site);
-                        newLemma.setLemma(lemmaStr);
-                        newLemma.setFrequency(0);
-                        return newLemma;
-                    });
-
-            lemma.setFrequency(lemma.getFrequency() + 1);
-            lemma = lemmaRepository.save(lemma);
-
-            IndexEntity indexEntity = new IndexEntity();
-            indexEntity.setPage(page);
-            indexEntity.setLemma(lemma);
-            indexEntity.setRank(rank);
-            indexRepository.save(indexEntity);
-        }
-    }
-
-
+    // ========================================================================
+    // indexPage
+    // ========================================================================
 
     @Override
-    @Transactional
     public GenericResponse indexPage(String url) {
         try {
-            if (lemmaFinder == null){
-                lemmaFinder = LemmaFinder.getInstance();
-            }
+            log.info("Индексация страницы: {}", url);
 
+            // Ищем подходящий сайт из конфига
             searchengine.config.Site matchingConfig = null;
-
             for (searchengine.config.Site configSite : sitesList.getSites()) {
-                if (url.startsWith(configSite.getUrl())){
+                if (url.startsWith(configSite.getUrl())) {
                     matchingConfig = configSite;
                     break;
                 }
             }
 
-            if (matchingConfig == null){
-                return new GenericResponse(false, "Данная страница находиться за пределами");
+            if (matchingConfig == null) {
+                return new GenericResponse(false,
+                        "Данная страница находится за пределами сайтов, указанных в конфигурационном файле");
             }
 
-            searchengine.model.Site siteEntity = siteRepository.findByUrl(matchingConfig.getUrl());
-            if (siteEntity == null){
-                siteEntity = new searchengine.model.Site();
-                siteEntity.setName(matchingConfig.getName());
-                siteEntity.setUrl(matchingConfig.getUrl());
-                siteEntity.setStatus(SiteStatus.INDEXED);
-                siteEntity.setStatusTime(LocalDateTime.now());
-                siteEntity.setLastError(null);
-                siteEntity = siteRepository.save(siteEntity);
+            Site siteEntity = siteInitializer.getOrCreateSite(
+                    matchingConfig.getUrl(),
+                    matchingConfig.getName()
+            );
+
+            if (siteEntity == null) {
+                return new GenericResponse(false, "Не удалось получить сайт из БД");
             }
 
             String pagePath = getPath(url, siteEntity.getUrl());
 
-            pageRepository.findBySiteAndPath(siteEntity, pagePath).ifPresent(existingPage -> {
-                List<IndexEntity> indexEntities = indexRepository.findByPage(existingPage);
-                for (IndexEntity idx : indexEntities) {
-                    Lemma lemma = idx.getLemma();
-                    int newFreq = lemma.getFrequency() - 1;
-                    if (newFreq <= 0){
-                        lemmaRepository.delete(lemma);
-                    } else {
-                        lemma.setFrequency(newFreq);
-                        lemmaRepository.save(lemma);
-                    }
-                }
+            // Удаляем старую версию
+            pageIndexingHelper.deletePageIfExists(siteEntity, pagePath);
 
-                indexRepository.deleteAll(indexEntities);
-                pageRepository.delete(existingPage);
-            });
-
-            Connection connection = Jsoup.connect(url)
+            // Загружаем страницу
+            Connection.Response response = Jsoup.connect(url)
                     .userAgent(userAgent)
                     .referrer(referer)
                     .timeout(10_000)
-                    .ignoreHttpErrors(true);
+                    .ignoreHttpErrors(true)
+                    .execute();
 
-            Connection.Response response = connection.execute();
             int statusCode = response.statusCode();
 
-            if (statusCode >= 400){
-                Page errorPage = new Page();
-                errorPage.setSite(siteEntity);
-                errorPage.setPath(pagePath);
-                errorPage.setCode(statusCode);
-                errorPage.setContent("");
-                pageRepository.save(errorPage);
+            if (statusCode >= 400) {
+                pageIndexingHelper.savePage(siteEntity, pagePath, statusCode, "");
                 return new GenericResponse(false, "Страница вернула ошибку " + statusCode);
             }
 
             Document doc = response.parse();
+            Page page = pageIndexingHelper.savePage(siteEntity, pagePath, statusCode, doc.html());
 
-            Page page = new Page();
-            page.setSite(siteEntity);
-            page.setPath(pagePath);
-            page.setCode(statusCode);
-            page.setContent(doc.html());
-            page = pageRepository.save(page);
-
-            String text = lemmaFinder.clearHtml(doc.html());
-            processPageIndexing(siteEntity, page, text);
+            if (page != null) {
+                String text = lemmaFinder.clearHtml(doc.html());
+                pageIndexingHelper.processPageIndexing(siteEntity, page, text);
+            }
 
             return new GenericResponse(true);
-        } catch (DataAccessException e) {
-            log.error("Ошибка при работе с БД в методе indexPage()", e);
-            return new GenericResponse(false, "Ошибка при работе с базой данных");
-        } catch (IOException ex){
-            log.error("Ошибка при загрузке страницы", ex);
-            return  new GenericResponse(false, "Ошибка при загрузке страницы: " + ex.getMessage());
-        } catch (Exception er) {
-             log.error("Общая ошибка в indexPage()", er);
-             return new GenericResponse(false, "Ошибка при индексации страницы");
+
+        } catch (IOException ex) {
+            log.error("Ошибка загрузки страницы", ex);
+            return new GenericResponse(false, "Ошибка загрузки: " + ex.getMessage());
+        } catch (Exception e) {
+            log.error("Ошибка индексации страницы", e);
+            return new GenericResponse(false, "Ошибка: " + e.getMessage());
+        }
+    }
+
+    // ========================================================================
+    // ПРИВАТНЫЕ МЕТОДЫ
+    // ========================================================================
+
+    private void crawlSite(Site site, String siteUrl, ForkJoinPool pool) {
+        try {
+            log.info(">>> Запуск краулера: {} (id={})", siteUrl, site.getId());
+
+            Set<String> visitedUrls = ConcurrentHashMap.newKeySet();
+            PageCrawlerTask rootTask = new PageCrawlerTask(site, siteUrl, visitedUrls, 0);
+
+            pool.invoke(rootTask);
+
+            log.info("<<< Краулер завершён: {} (посещено: {} URL)", siteUrl, visitedUrls.size());
+
+            siteStatusUpdater.updateSiteToIndexed(site);
+
+        } catch (Exception e) {
+            log.error("Ошибка краулера {}: {}", siteUrl, e.getMessage(), e);
+            siteStatusUpdater.updateSiteStatusToFailed(site, e.getMessage());
+        }
+    }
+
+    private void waitForCompletion(List<CompletableFuture<Void>> futures) {
+        try {
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+
+            log.info("╔════════════════════════════════════════╗");
+            log.info("║       ИНДЕКСАЦИЯ ЗАВЕРШЕНА             ║");
+            log.info("╚════════════════════════════════════════╝");
+            log.info("Всего страниц: {}", totalPagesIndexed.get());
+
+        } catch (Exception e) {
+            log.error("Ошибка ожидания", e);
+        } finally {
+            for (ForkJoinPool pool : activePools) {
+                pool.shutdown();
+            }
+            activePools.clear();
+            indexingInProgress.set(false);
         }
     }
 
     private String getPath(String fullUrl, String baseUrl) {
-        if (fullUrl.contains("#")){
+        if (fullUrl.contains("#")) {
             fullUrl = fullUrl.substring(0, fullUrl.indexOf("#"));
         }
-
-        if (fullUrl.startsWith(baseUrl)){
+        if (fullUrl.startsWith(baseUrl)) {
             String relative = fullUrl.substring(baseUrl.length());
-            if (relative.isEmpty()){
-                return "/";
-            }
-            if (!relative.startsWith("/")){
-                relative = "/" + relative;
-            }
+            if (relative.isEmpty()) return "/";
+            if (!relative.startsWith("/")) relative = "/" + relative;
             return relative;
         }
         return fullUrl;
     }
 
-    private class PageCrawlerTask extends RecursiveAction {
-        private final searchengine.model.Site site;
-        private final String url;
-        private final Set<String> visitUrls;
+    // ========================================================================
+    // PageCrawlerTask
+    // ========================================================================
 
-        public PageCrawlerTask(Site site, String url, Set<String> visitUrls) {
+    private class PageCrawlerTask extends RecursiveAction {
+
+        private final Site site;
+        private final String url;
+        private final Set<String> visitedUrls;
+        private final int depth;
+        private static final int MAX_DEPTH = 100;
+
+        public PageCrawlerTask(Site site, String url, Set<String> visitedUrls, int depth) {
             this.site = site;
             this.url = url;
-            this.visitUrls = visitUrls;
+            this.visitedUrls = visitedUrls;
+            this.depth = depth;
         }
 
         @Override
         protected void compute() {
-            if (!indexingInProgress.get() || Thread.currentThread().isInterrupted()){
+            if (!indexingInProgress.get() || Thread.currentThread().isInterrupted()) {
+                return;
+            }
+
+            if (depth > MAX_DEPTH) {
                 return;
             }
 
@@ -344,75 +374,73 @@ public class IndexServicesImpl implements IndexingService{
                 String cleanUrl = url.contains("#") ? url.substring(0, url.indexOf("#")) : url;
                 String path = getPath(cleanUrl, site.getUrl());
 
-                synchronized (visitUrls){
-                    if (visitUrls.contains(path) || pageRepository.existsBySiteAndPath(site, path)){
-                        return;
-                    }
-                    visitUrls.add(path);
+                if (!visitedUrls.add(path)) {
+                    return;
                 }
 
-                long delay = 150 + (long) (Math.random() * 350);
-                Thread.sleep(delay);
+                // Антибан задержка
+                Thread.sleep(150 + (long) (Math.random() * 200));
 
-                Connection connection = Jsoup.connect(cleanUrl)
+                Connection.Response response = Jsoup.connect(cleanUrl)
                         .userAgent(userAgent)
                         .referrer(referer)
                         .timeout(10000)
-                        .ignoreHttpErrors(true);
-
-                Connection.Response response = connection.execute();
+                        .ignoreHttpErrors(true)
+                        .followRedirects(true)
+                        .execute();
 
                 int statusCode = response.statusCode();
+                String contentType = response.contentType();
+
+                if (contentType != null && !contentType.contains("text/html")) {
+                    return;
+                }
 
                 Document doc = response.parse();
 
-                Page page = new Page();
-                page.setSite(site);
-                page.setPath(path);
-                page.setCode(statusCode);
-                page.setContent(doc.html());
-                page = pageRepository.save(page);
+                // Сохраняем страницу (отдельная транзакция)
+                Page page = pageIndexingHelper.savePage(site, path, statusCode, doc.html());
+                if (page == null) return;
 
-                site.setStatusTime(LocalDateTime.now());
-                siteRepository.save(site);
-
-                if (statusCode >= 200 && statusCode < 400){
+                // Индексируем (каждая лемма — отдельная транзакция)
+                if (statusCode >= 200 && statusCode < 400) {
                     String text = lemmaFinder.clearHtml(doc.html());
-                    processPageIndexing(site, page, text);
+                    if (text != null && !text.isBlank()) {
+                        pageIndexingHelper.processPageIndexing(site, page, text);
+                    }
+
+                    int count = totalPagesIndexed.incrementAndGet();
+                    if (count % 10 == 0) {
+                        log.info("[{}] Проиндексировано: {} страниц", site.getName(), count);
+                    }
                 }
 
-                Elements links = doc.select("a[href]");
-                List<PageCrawlerTask> tasks = new ArrayList<>();
+                // Собираем ссылки
+                List<PageCrawlerTask> subTasks = new ArrayList<>();
+                for (Element link : doc.select("a[href]")) {
+                    if (!indexingInProgress.get()) break;
 
-                for (Element link : links) {
                     String absUrl = link.absUrl("href");
-                    if (absUrl.isEmpty() || !absUrl.startsWith(site.getUrl())){
-                        continue;
-                    }
-
-                    if (absUrl.contains("#")){
-                        absUrl = absUrl.substring(0, absUrl.indexOf("#"));
-
-                    }
-
-                    if (absUrl.matches(".*\\\\.(jpg|jpeg|png|gif|pdf|doc|docx|xls|xlsx|zip|rar)$")){
-                        continue;
-                    }
+                    if (absUrl.isEmpty() || !absUrl.startsWith(site.getUrl())) continue;
+                    if (absUrl.contains("#")) absUrl = absUrl.substring(0, absUrl.indexOf("#"));
+                    if (absUrl.matches(".*\\.(jpg|jpeg|png|gif|pdf|doc|docx|zip|rar|mp3|mp4)$")) continue;
 
                     String linkPath = getPath(absUrl, site.getUrl());
-                    synchronized (visitUrls){
-                        if (!visitUrls.contains(linkPath)){
-                            tasks.add(new PageCrawlerTask(site, absUrl, visitUrls));
-                        }
+                    if (!visitedUrls.contains(linkPath)) {
+                        subTasks.add(new PageCrawlerTask(site, absUrl, visitedUrls, depth + 1));
                     }
                 }
 
-                invokeAll(tasks);
+                if (!subTasks.isEmpty()) {
+                    invokeAll(subTasks);
+                }
+
             } catch (InterruptedException e) {
-               Thread.currentThread().interrupt();
-               log.debug("Задача прервана");
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                log.debug("Ошибка загрузки {}: {}", url, e.getMessage());
             } catch (Exception e) {
-                log.error("Ошибка при обходе url: {}", url, e);
+                log.debug("Ошибка обработки {}: {}", url, e.getMessage());
             }
         }
     }

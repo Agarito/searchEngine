@@ -10,9 +10,23 @@ import java.util.Optional;
 @Repository
 public interface PageRepository extends JpaRepository<Page, Integer> {
 
-    boolean existsBySiteAndPath(Site site, String path);
-
+    /**
+     * Поиск страницы по сайту и пути
+     */
     Optional<Page> findBySiteAndPath(Site site, String path);
 
-    int countBySite(searchengine.model.Site site);
+    /**
+     * Проверка существования страницы
+     */
+    boolean existsBySiteAndPath(Site site, String path);
+
+    /**
+     * Подсчёт страниц для сайта
+     */
+    int countBySite(Site site);
+
+    /**
+     * Удаление всех страниц сайта
+     */
+    void deleteBySite(Site site);
 }

@@ -4,54 +4,85 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import searchengine.config.Site;
 import searchengine.config.SitesList;
+import searchengine.dao.LemmaRepository;
+import searchengine.dao.PageRepository;
+import searchengine.dao.SiteRepository;
 import searchengine.dto.statistics.DetailedStatisticsItem;
 import searchengine.dto.statistics.StatisticsData;
 import searchengine.dto.statistics.StatisticsResponse;
 import searchengine.dto.statistics.TotalStatistics;
+import searchengine.model.SiteStatus;
 
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Random;
+import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
 public class StatisticsServiceImpl implements StatisticsService {
 
-    private final Random random = new Random();
     private final SitesList sites;
+    private final SiteRepository siteRepository;
+    private final PageRepository pageRepository;
+    private final LemmaRepository lemmaRepository;
 
     @Override
     public StatisticsResponse getStatistics() {
-        String[] statuses = { "INDEXED", "FAILED", "INDEXING" };
-        String[] errors = {
-                "Ошибка индексации: главная страница сайта не доступна",
-                "Ошибка индексации: сайт не доступен",
-                ""
-        };
-
         TotalStatistics total = new TotalStatistics();
         total.setSites(sites.getSites().size());
-        total.setIndexing(true);
+
+        boolean isIndexing = !siteRepository.findByStatus(SiteStatus.INDEXING).isEmpty();
+        total.setIndexing(isIndexing);
 
         List<DetailedStatisticsItem> detailed = new ArrayList<>();
-        List<Site> sitesList = sites.getSites();
-        for(int i = 0; i < sitesList.size(); i++) {
-            Site site = sitesList.get(i);
+        int totalPages = 0;
+        int totalLemmas = 0;
+
+        for (Site configSite : sites.getSites()) {
             DetailedStatisticsItem item = new DetailedStatisticsItem();
-            item.setName(site.getName());
-            item.setUrl(site.getUrl());
-            int pages = random.nextInt(1_000);
-            int lemmas = pages * random.nextInt(1_000);
-            item.setPages(pages);
-            item.setLemmas(lemmas);
-            item.setStatus(statuses[i % 3]);
-            item.setError(errors[i % 3]);
-            item.setStatusTime(System.currentTimeMillis() -
-                    (random.nextInt(10_000)));
-            total.setPages(total.getPages() + pages);
-            total.setLemmas(total.getLemmas() + lemmas);
+            item.setName(configSite.getName());
+            item.setUrl(configSite.getUrl());
+
+            // Используем Optional
+            Optional<searchengine.model.Site> siteEntityOpt = siteRepository.findByUrl(configSite.getUrl());
+
+            if (siteEntityOpt.isPresent()) {
+                searchengine.model.Site siteEntity = siteEntityOpt.get();
+
+                int pages = pageRepository.countBySite(siteEntity);
+                int lemmas = lemmaRepository.countBySite(siteEntity);
+
+                item.setPages(pages);
+                item.setLemmas(lemmas);
+                item.setStatus(siteEntity.getStatus().toString());
+                item.setError(siteEntity.getLastError() != null ? siteEntity.getLastError() : "");
+
+                if (siteEntity.getStatusTime() != null) {
+                    long statusTimeMillis = siteEntity.getStatusTime()
+                            .atZone(ZoneId.systemDefault())
+                            .toInstant()
+                            .toEpochMilli();
+                    item.setStatusTime(statusTimeMillis);
+                } else {
+                    item.setStatusTime(System.currentTimeMillis());
+                }
+
+                totalPages += pages;
+                totalLemmas += lemmas;
+            } else {
+                item.setPages(0);
+                item.setLemmas(0);
+                item.setStatus("NOT_INDEXED");
+                item.setError("");
+                item.setStatusTime(System.currentTimeMillis());
+            }
+
             detailed.add(item);
         }
+
+        total.setPages(totalPages);
+        total.setLemmas(totalLemmas);
 
         StatisticsResponse response = new StatisticsResponse();
         StatisticsData data = new StatisticsData();

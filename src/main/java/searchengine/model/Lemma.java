@@ -1,20 +1,22 @@
 package searchengine.model;
 
-import jdk.jfr.Frequency;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 import javax.persistence.*;
-import javax.persistence.criteria.Fetch;
 import java.util.ArrayList;
 import java.util.List;
+
+// Удалены неиспользуемые импорты:
+// import jdk.jfr.Frequency;
+// import javax.persistence.criteria.Fetch;
 
 @Entity
 @Table(name = "lemma",
         uniqueConstraints = {
-            @UniqueConstraint(columnNames = {"site_id", "lemma"})
+                @UniqueConstraint(columnNames = {"site_id", "lemma"})
         })
 @Getter
 @Setter
@@ -36,8 +38,6 @@ public class Lemma {
     @Column(columnDefinition = "INT NOT NULL")
     private int frequency;
 
-
     @OneToMany(mappedBy = "lemma", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<IndexEntity> indexes = new ArrayList<>();
-
 }

@@ -11,7 +11,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 @Entity
-@Table(name = "site")
+@Table(name = "site",
+        indexes = {
+                @Index(name = "url_index", columnList = "url", unique = true)
+        })
 @Getter
 @Setter
 @NoArgsConstructor
@@ -32,7 +35,7 @@ public class Site {
     @Column(name = "last_error", columnDefinition = "TEXT")
     private String lastError;
 
-    @Column(columnDefinition = "VARCHAR(255) NOT NULL")
+    @Column(columnDefinition = "VARCHAR(255) NOT NULL", unique = true)
     private String url;
 
     @Column(columnDefinition = "VARCHAR(255) NOT NULL")
@@ -43,5 +46,4 @@ public class Site {
 
     @OneToMany(mappedBy = "site", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<Lemma> lemmas = new ArrayList<>();
-
 }
